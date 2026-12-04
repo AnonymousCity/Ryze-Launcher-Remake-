@@ -9,6 +9,17 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: auto-unzip
+  cancel-in-progress: false
+
+env:
+  # true  = kalau isi zip dibungkus 1 folder (mis. "repo-main/"), isinya dinaikkan ke folder tempat zip berada
+  # false = folder pembungkus dipertahankan
+  FLATTEN_TOP_FOLDER: "false"
+  # File lebih besar dari ini tidak di-commit (batas GitHub 100 MB per file)
+  MAX_FILE_MB: "95"
+
 jobs:
   unzip:
     runs-on: ubuntu-latest
@@ -18,25 +29,98 @@ jobs:
         with:
           lfs: false
 
-      - name: Extract and remove zip files
+      - name: Extract zip files
+        shell: bash
         run: |
-          find . -name "*.zip" | while read filename; do
-            unzip -o "$filename" -d "$(dirname "$filename")"
-            rm "$filename"
+          set -euo pipefail
+          : > "$RUNNER_TEMP/skipped.txt"
+
+          mapfile -d '' zips < <(find . -type f -iname '*.zip' -not -path './.git/*' -print0)
+          if [ "${#zips[@]}" -eq 0 ]; then
+            echo "Tidak ada file zip."
+            exit 0
+          fi
+
+          for zip in "${zips[@]}"; do
+            dest="$(dirname "$zip")"
+            tmp="$(mktemp -d)"
+            echo "::group::Ekstrak $zip"
+
+            if ! unzip -q -o "$zip" -d "$tmp"; then
+              echo "::error::Gagal mengekstrak $zip (file rusak atau berpassword)"
+              exit 1
+            fi
+            rm -rf "$tmp/__MACOSX"
+            find "$tmp" -name '.DS_Store' -delete
+
+            # Folder pembungkus tunggal (opsional dinaikkan)
+            src="$tmp"
+            if [ "$FLATTEN_TOP_FOLDER" = "true" ]; then
+              mapfile -d '' tops < <(find "$tmp" -mindepth 1 -maxdepth 1 -print0)
+              if [ "${#tops[@]}" -eq 1 ] && [ -d "${tops[0]}" ]; then
+                src="${tops[0]}"
+              fi
+            fi
+
+            # 1) File pointer Git LFS (isi asli tidak ikut di zip) -> jangan di-commit
+            find "$src" -type f -size -2k -exec grep -l -m1 -E '^version https://git-lfs\.github\.com/spec/v1' {} + > "$tmp.ptr" 2>/dev/null || true
+            # 2) File di atas batas GitHub -> jangan di-commit
+            find "$src" -type f -size +"${MAX_FILE_MB}M" > "$tmp.big" 2>/dev/null || true
+
+            awk -v p="$src/" 'index($0,p)==1{print "POINTER LFS (isi asli tidak ada)\t" substr($0,length(p)+1)}' "$tmp.ptr" >> "$RUNNER_TEMP/skipped.txt"
+            awk -v p="$src/" -v m="$MAX_FILE_MB" 'index($0,p)==1{print "TERLALU BESAR (>" m " MB)\t" substr($0,length(p)+1)}' "$tmp.big" >> "$RUNNER_TEMP/skipped.txt"
+
+            # Buang file yang dilewati dari folder sementara sebelum disalin
+            while IFS= read -r f; do rm -f -- "$f"; done < "$tmp.ptr"
+            while IFS= read -r f; do rm -f -- "$f"; done < "$tmp.big"
+            # Workflow dari zip tidak boleh menimpa/menambah .github/workflows (ditolak GitHub)
+            rm -rf "$src/.github/workflows"
+            # Jangan timpa .gitattributes milik repo kalau zip diekstrak di root
+            if [ "$dest" = "." ]; then rm -f "$src/.gitattributes"; fi
+
+            cp -a "$src"/. "$dest"/
+
+            # Hapus aturan LFS HANYA dari .gitattributes hasil ekstrakan, bukan milik repo
+            while IFS= read -r -d '' ga; do
+              if [ "$dest" = "." ] && [ "$ga" = "./.gitattributes" ]; then continue; fi
+              f="$dest/${ga#./}"
+              if [ -f "$f" ]; then sed -i '/filter=lfs/d' "$f"; fi
+            done < <(cd "$src" && find . -name .gitattributes -print0)
+
+            rm -f "$zip"
+            rm -rf "$tmp" "$tmp.ptr" "$tmp.big"
+            echo "::endgroup::"
           done
 
-      - name: Disable Git LFS completely and push
+      - name: Ringkasan file yang dilewati
+        if: always()
+        shell: bash
         run: |
-          # Hapus hooks Git LFS yang memblokir proses push
-          git lfs uninstall
-          rm -rf .git/hooks/pre-push .git/lfs
+          if [ -s "$RUNNER_TEMP/skipped.txt" ]; then
+            {
+              echo "### File yang TIDAK di-commit"
+              echo
+              echo "| Alasan | File |"
+              echo "|---|---|"
+              awk -F'\t' '{print "| " $1 " | `" $2 "` |"}' "$RUNNER_TEMP/skipped.txt"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Sebagian file dilewati. Lihat Summary run ini."
+          fi
 
-          # Hapus semua aturan filter=lfs di seluruh file .gitattributes (termasuk hasil ekstrakan)
-          find . -name ".gitattributes" -exec sed -i '/filter=lfs/d' {} +
+      - name: Commit and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Aktifkan LFS lokal: kalau ada file asli yang cocok aturan LFS repo, objeknya ikut terunggah
+          git lfs install --local
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git add .
-          git commit -m "Auto-extract zip file" || exit 0
-          git push
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan untuk di-commit."
+            exit 0
+          fi
+          git commit -m "Auto-extract zip files"
+          git push || { git pull --rebase && git push; }
           
