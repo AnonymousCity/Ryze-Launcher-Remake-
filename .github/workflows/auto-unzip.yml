@@ -1,0 +1,32 @@
+name: Auto Unzip Files
+
+on:
+  push:
+    paths:
+      - '**.zip' # Berjalan hanya jika ada file .zip yang di-upload/push
+
+permissions:
+  contents: write # Memberi izin Actions untuk mengedit & menyimpan file ke repo
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract and remove zip files
+        run: |
+          find . -name "*.zip" | while read filename; do
+            unzip -o "$filename" -d "$(dirname "$filename")"
+            rm "$filename"
+          done
+
+      - name: Commit and push extracted files
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add .
+          git commit -m "Auto-extract zip file" || exit 0
+          git push
+          
