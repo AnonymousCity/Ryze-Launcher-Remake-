@@ -4,7 +4,7 @@ on:
   push:
     paths:
       - '**.zip'
-  workflow_dispatch: # Tambahan: agar bisa dijalankan manual lewat tombol di tab Actions
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -16,7 +16,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          lfs: false # Jangan unduh pointer LFS lama
+          lfs: false
 
       - name: Extract and remove zip files
         run: |
@@ -25,9 +25,15 @@ jobs:
             rm "$filename"
           done
 
-      - name: Commit and push extracted files
+      - name: Disable Git LFS completely and push
         run: |
-          git lfs uninstall # Matikan Git LFS agar file .so langsung ter-upload sebagai file biasa
+          # Hapus hooks Git LFS yang memblokir proses push
+          git lfs uninstall
+          rm -rf .git/hooks/pre-push .git/lfs
+
+          # Hapus semua aturan filter=lfs di seluruh file .gitattributes (termasuk hasil ekstrakan)
+          find . -name ".gitattributes" -exec sed -i '/filter=lfs/d' {} +
+
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add .
