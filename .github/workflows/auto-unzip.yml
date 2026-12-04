@@ -3,10 +3,11 @@ name: Auto Unzip Files
 on:
   push:
     paths:
-      - '**.zip' # Berjalan hanya jika ada file .zip yang di-upload/push
+      - '**.zip'
+  workflow_dispatch: # Tambahan: agar bisa dijalankan manual lewat tombol di tab Actions
 
 permissions:
-  contents: write # Memberi izin Actions untuk mengedit & menyimpan file ke repo
+  contents: write
 
 jobs:
   unzip:
@@ -14,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          lfs: false # Jangan unduh pointer LFS lama
 
       - name: Extract and remove zip files
         run: |
@@ -24,6 +27,7 @@ jobs:
 
       - name: Commit and push extracted files
         run: |
+          git lfs uninstall # Matikan Git LFS agar file .so langsung ter-upload sebagai file biasa
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add .
